@@ -1,14 +1,27 @@
-import React, { createContext, useContext, useEffect, useMemo, useState } from 'react'
+import React, { createContext, useCallback, useContext, useEffect, useState } from 'react'
+import { createTypedCustomEvent, SETTINGS_EVENTS } from '../events/schema'
 import { useLocalStorage } from '../hooks/useLocalStorage'
-import { validateAndNormalize } from '../lib/settingsSchema'
+import { QUIET_HOURS_DEFAULTS, parseHHmm } from '../lib/quietHours'
+import { updateSettings } from '../api/settings'
+import {
+  clearOutbox,
+  flushOutbox,
+  getOutboxPendingCount,
+  subscribeOutbox,
+} from '../lib/offlineOutbox'
+import { defaultSettings } from '../lib/settingsSchema'
 
-type ThemeMode = 'light' | 'dark' | 'system'
+export type ThemeMode = 'light' | 'dark' | 'system'
+import { useLocale } from '../hooks/useLocale'
+import { isSupportedLocale, type SupportedLocale } from '../i18n/config'
 /** Network option literal union */
 export type NetworkOption = 'public' | 'test'
 /** Address display option literal union */
 export type AddressDisplayOption = 'full' | 'short' | 'friendly'
 /** Auto dismiss option literal union */
 export type AutoDismissOption = 'off' | '3s' | '5s' | '8s'
+/** Re-export so consumers can import from one place. */
+export type { SupportedLocale }
 
 /** The persisted settings payload (the subset of state written to localStorage). */
 export interface SettingsPayload {
@@ -17,6 +30,11 @@ export interface SettingsPayload {
   addressDisplay: AddressDisplayOption
   toastsEnabled: boolean
   autoDismiss: AutoDismissOption
+  quietHoursEnabled: boolean
+  quietHoursStart: string
+  quietHoursEnd: string
+  unlockRemindersEnabled: boolean
+  locale: SupportedLocale
 }
 
 export interface SettingsState {
@@ -25,19 +43,43 @@ export interface SettingsState {
   addressDisplay: AddressDisplayOption
   toastsEnabled: boolean
   autoDismiss: AutoDismissOption
+  quietHoursEnabled: boolean
+  quietHoursStart: string
+  quietHoursEnd: string
+  unlockRemindersEnabled: boolean
+  locale: SupportedLocale
   setThemeMode: (m: ThemeMode) => void
   setNetwork: (n: NetworkOption) => void
   setAddressDisplay: (s: AddressDisplayOption) => void
   setToastsEnabled: (b: boolean) => void
   setAutoDismiss: (s: AutoDismissOption) => void
+  setQuietHoursEnabled: (b: boolean) => void
+  setQuietHoursStart: (value: string) => void
+  setQuietHoursEnd: (value: string) => void
+  setUnlockRemindersEnabled: (b: boolean) => void
+  setLocale: (l: SupportedLocale) => Promise<void>
+  /** True while a locale bundle is being fetched. */
+  isLocaleLoading: boolean
   /**
    * Persist settings. Pass an explicit payload to save immediately (avoids the
    * stale-state race when called right after the individual setters); omit it to
    * persist the current context state.
    */
   saveSettings: (next?: SettingsPayload) => void
+  /**
+   * Apply and persist only the theme mode (e.g. from the `T` shortcut), leaving any
+   * other unsaved edits in the settings form untouched.
+   */
+  applyThemeMode: (m: ThemeMode) => void
+  resetToDefaults: () => void
   cancelSettings: () => void
   hasUnsavedChanges: boolean
+  /** True when at least one settings PATCH is queued in the offline outbox. */
+  hasPendingOfflineSave: boolean
+  /** Number of settings PATCHes currently queued in the offline outbox. */
+  pendingOfflineSaveCount: number
+  /** Manually attempt to replay queued settings PATCHes (e.g. on reconnect). */
+  flushPendingOfflineSaves: () => void
 }
 
 type PersistedSettings = {
@@ -46,6 +88,11 @@ type PersistedSettings = {
   addressDisplay: AddressDisplayOption
   toastsEnabled: boolean
   autoDismiss: AutoDismissOption
+  quietHoursEnabled: boolean
+  quietHoursStart: string
+  quietHoursEnd: string
+  unlockRemindersEnabled: boolean
+  locale: SupportedLocale
 }
 
 const STORAGE_KEY = 'credence:settings'
@@ -53,13 +100,22 @@ const LEGACY_THEME_KEY = 'theme'
 
 const VALID_THEMES: ThemeMode[] = ['light', 'dark', 'system']
 
-export const defaultPersistedSettings: PersistedSettings = {
-  themeMode: 'system',
-  network: 'public',
-  addressDisplay: 'short',
-  toastsEnabled: true,
-  autoDismiss: '5s',
+const schemaDefaults = defaultSettings()
+
+export const DEFAULT_SETTINGS: Readonly<SettingsPayload> = {
+  themeMode: schemaDefaults.themeMode,
+  network: schemaDefaults.network as NetworkOption,
+  addressDisplay: schemaDefaults.addressDisplay as AddressDisplayOption,
+  toastsEnabled: schemaDefaults.toastsEnabled,
+  autoDismiss: schemaDefaults.autoDismiss as AutoDismissOption,
+  quietHoursEnabled: schemaDefaults.quietHoursEnabled,
+  quietHoursStart: QUIET_HOURS_DEFAULTS.start,
+  quietHoursEnd: QUIET_HOURS_DEFAULTS.end,
+  unlockRemindersEnabled: false,
+  locale: 'en',
 }
+
+const defaultPersistedSettings: PersistedSettings = { ...DEFAULT_SETTINGS }
 
 const defaultState: SettingsState = {
   ...defaultPersistedSettings,
@@ -68,10 +124,20 @@ const defaultState: SettingsState = {
   setAddressDisplay: () => {},
   setToastsEnabled: () => {},
   setAutoDismiss: () => {},
-  resetToDefaults: () => {},
+  setQuietHoursEnabled: () => {},
+  setQuietHoursStart: () => {},
+  setQuietHoursEnd: () => {},
+  setUnlockRemindersEnabled: () => {},
+  setLocale: async () => {},
+  isLocaleLoading: false,
   saveSettings: (_payload?: SettingsPayload) => {},
+  applyThemeMode: (_m: ThemeMode) => {},
+  resetToDefaults: () => {},
   cancelSettings: () => {},
   hasUnsavedChanges: false,
+  hasPendingOfflineSave: false,
+  pendingOfflineSaveCount: 0,
+  flushPendingOfflineSaves: () => {},
 }
 
 const SettingsContext = createContext<SettingsState>(defaultState)
@@ -106,11 +172,15 @@ function useMigrateLegacyTheme(): void {
     // Bootstrap credence:settings so useLocalStorage reads the migrated theme.
     localStorage.setItem(
       STORAGE_KEY,
-      JSON.stringify({ ...defaultPersistedSettings, themeMode: legacyTheme as ThemeMode }),
+      JSON.stringify({ ...defaultPersistedSettings, themeMode: legacyTheme as ThemeMode })
     )
 
     return null
   })
+}
+
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : String(n)
 }
 
 export function SettingsProvider({ children }: { children: React.ReactNode }) {
@@ -120,7 +190,7 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
   // Single localStorage read — replaces five individual JSON.parse calls on every mount.
   const [persistedSettingsRaw, setPersistedSettings] = useLocalStorage<PersistedSettings>(
     STORAGE_KEY,
-    defaultPersistedSettings,
+    defaultPersistedSettings
   )
 
   // Validation helpers for persisted values
@@ -128,69 +198,239 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
   const VALID_ADDRESS_DISPLAYS: AddressDisplayOption[] = ['full', 'short', 'friendly']
   const VALID_AUTO_DISMISSES: AutoDismissOption[] = ['off', '3s', '5s', '8s']
 
+  const coerceThemeMode = (v: string): ThemeMode =>
+    (VALID_THEMES.includes(v as ThemeMode) ? v : defaultPersistedSettings.themeMode) as ThemeMode
   const coerceNetwork = (v: string): NetworkOption =>
-    (VALID_NETWORKS.includes(v as NetworkOption) ? v : defaultPersistedSettings.network) as NetworkOption
+    (VALID_NETWORKS.includes(v as NetworkOption)
+      ? v
+      : defaultPersistedSettings.network) as NetworkOption
   const coerceAddressDisplay = (v: string): AddressDisplayOption =>
-    (VALID_ADDRESS_DISPLAYS.includes(v as AddressDisplayOption) ? v : defaultPersistedSettings.addressDisplay) as AddressDisplayOption
+    (VALID_ADDRESS_DISPLAYS.includes(v as AddressDisplayOption)
+      ? v
+      : defaultPersistedSettings.addressDisplay) as AddressDisplayOption
   const coerceAutoDismiss = (v: string): AutoDismissOption =>
-    (VALID_AUTO_DISMISSES.includes(v as AutoDismissOption) ? v : defaultPersistedSettings.autoDismiss) as AutoDismissOption
+    (VALID_AUTO_DISMISSES.includes(v as AutoDismissOption)
+      ? v
+      : defaultPersistedSettings.autoDismiss) as AutoDismissOption
+  /**
+   * Coerce an `HH:mm` value from storage back to a canonical string. Falls back
+   * to the configured default when the persisted value is missing, malformed, or
+   * not a string — this is the recovery path for legacy payloads (no quiet hours
+   * field) without throwing.
+   */
+  const coerceHHmm = (v: unknown, fallback: string): string => {
+    const parsed = parseHHmm(v)
+    return parsed.ok ? `${pad2(parsed.hours)}:${pad2(parsed.minutes)}` : fallback
+  }
+  const coerceLocale = (v: unknown): SupportedLocale =>
+    isSupportedLocale(v) ? v : defaultPersistedSettings.locale
+
+  const hasPersistedSettings = (
+    value: Partial<PersistedSettings> | undefined
+  ): value is Partial<PersistedSettings> => {
+    if (!value || typeof value !== 'object') return false
+
+    const entries = Object.entries(value) as Array<[keyof PersistedSettings, unknown]>
+    for (const [key, entryValue] of entries) {
+      if (key === 'themeMode' && typeof entryValue === 'string') {
+        if (!VALID_THEMES.includes(entryValue as ThemeMode)) return false
+      }
+      if (key === 'network' && typeof entryValue === 'string') {
+        if (!VALID_NETWORKS.includes(entryValue as NetworkOption)) return false
+      }
+      if (key === 'addressDisplay' && typeof entryValue === 'string') {
+        if (!VALID_ADDRESS_DISPLAYS.includes(entryValue as AddressDisplayOption)) return false
+      }
+      if (key === 'autoDismiss' && typeof entryValue === 'string') {
+        if (!VALID_AUTO_DISMISSES.includes(entryValue as AutoDismissOption)) return false
+      }
+      if (key === 'toastsEnabled' && typeof entryValue !== 'boolean') return false
+      if (key === 'quietHoursEnabled' && typeof entryValue !== 'boolean') return false
+      if (key === 'quietHoursStart' && typeof entryValue !== 'string') return false
+      if (key === 'quietHoursEnd' && typeof entryValue !== 'string') return false
+      if (key === 'unlockRemindersEnabled' && typeof entryValue !== 'boolean') return false
+    }
+
+    return true
+  }
+
+  const safePersistedSettingsRaw = hasPersistedSettings(persistedSettingsRaw)
+    ? persistedSettingsRaw
+    : defaultPersistedSettings
 
   const persistedSettings: PersistedSettings = {
-    ...persistedSettingsRaw,
-    network: coerceNetwork(persistedSettingsRaw.network as unknown as string),
-    addressDisplay: coerceAddressDisplay(persistedSettingsRaw.addressDisplay as unknown as string),
-    autoDismiss: coerceAutoDismiss(persistedSettingsRaw.autoDismiss as unknown as string),
+    ...safePersistedSettingsRaw,
+    themeMode: coerceThemeMode(safePersistedSettingsRaw.themeMode as unknown as string),
+    network: coerceNetwork(safePersistedSettingsRaw.network as unknown as string),
+    addressDisplay: coerceAddressDisplay(
+      safePersistedSettingsRaw.addressDisplay as unknown as string
+    ),
+    autoDismiss: coerceAutoDismiss(safePersistedSettingsRaw.autoDismiss as unknown as string),
+    quietHoursStart: coerceHHmm(
+      safePersistedSettingsRaw.quietHoursStart,
+      defaultPersistedSettings.quietHoursStart
+    ),
+    quietHoursEnd: coerceHHmm(
+      safePersistedSettingsRaw.quietHoursEnd,
+      defaultPersistedSettings.quietHoursEnd
+    ),
+    locale: coerceLocale(persistedSettingsRaw.locale),
   }
 
   const [themeMode, setThemeMode] = useState<ThemeMode>(persistedSettings.themeMode)
   const [network, setNetwork] = useState<NetworkOption>(persistedSettings.network)
-  const [addressDisplay, setAddressDisplay] = useState<AddressDisplayOption>(persistedSettings.addressDisplay)
+  const [addressDisplay, setAddressDisplay] = useState<AddressDisplayOption>(
+    persistedSettings.addressDisplay
+  )
   const [toastsEnabled, setToastsEnabled] = useState<boolean>(persistedSettings.toastsEnabled)
   const [autoDismiss, setAutoDismiss] = useState<AutoDismissOption>(persistedSettings.autoDismiss)
+  const [quietHoursEnabled, setQuietHoursEnabled] = useState<boolean>(
+    persistedSettings.quietHoursEnabled
+  )
+  const [quietHoursStart, setQuietHoursStart] = useState<string>(persistedSettings.quietHoursStart)
+  const [quietHoursEnd, setQuietHoursEnd] = useState<string>(persistedSettings.quietHoursEnd)
+  const [unlockRemindersEnabled, setUnlockRemindersEnabled] = useState<boolean>(
+    persistedSettings.unlockRemindersEnabled
+  )
+
+  // useLocale owns bundle loading, i18n.changeLanguage(), and its own localStorage key.
+  // We initialise it with the coerced persisted value so the two stores stay in sync.
+  const { locale, setLocale, isLoading: isLocaleLoading } = useLocale()
 
   // Tracks the last explicitly saved state; drives unsaved-changes detection and cancel.
-  const [originalSettings, setOriginalSettings] = useState<PersistedSettings>(normalizedPersistedSettings)
+  const [originalSettings, setOriginalSettings] = useState<PersistedSettings>(persistedSettings)
 
+  // Offline outbox state: number of queued settings PATCHes awaiting replay.
+  const [pendingOfflineSaveCount, setPendingOfflineSaveCount] = useState<number>(() =>
+    getOutboxPendingCount()
+  )
+
+  // Keep the pending count in sync with the outbox (enqueue, flush, clear).
   useEffect(() => {
-    const isEquivalent =
-      persistedSettings.themeMode === normalizedPersistedSettings.themeMode &&
-      persistedSettings.network === normalizedPersistedSettings.network &&
-      persistedSettings.addressDisplay === normalizedPersistedSettings.addressDisplay &&
-      persistedSettings.toastsEnabled === normalizedPersistedSettings.toastsEnabled &&
-      persistedSettings.autoDismiss === normalizedPersistedSettings.autoDismiss
+    setPendingOfflineSaveCount(getOutboxPendingCount())
+    return subscribeOutbox(() => {
+      setPendingOfflineSaveCount(getOutboxPendingCount())
+    })
+  }, [])
 
-    if (!isEquivalent) {
-      setPersistedSettings(normalizedPersistedSettings)
-      setOriginalSettings(normalizedPersistedSettings)
+  // Replay queued settings PATCHes whenever connectivity returns.
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+
+    const handleOnline = () => {
+      void flushOutbox()
     }
-  }, [normalizedPersistedSettings, persistedSettings, setPersistedSettings])
+
+    window.addEventListener('online', handleOnline)
+    // Opportunistically flush on mount in case we came back online while unmounted.
+    if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+      void flushOutbox()
+    }
+
+    return () => window.removeEventListener('online', handleOnline)
+  }, [])
+
+  // Drop queued writes belonging to a previous identity epoch (wallet/network change).
+  useEffect(() => {
+    clearOutbox()
+    setPendingOfflineSaveCount(getOutboxPendingCount())
+  }, [network])
+
+  const flushPendingOfflineSaves = useCallback(() => {
+    void flushOutbox()
+  }, [])
 
   const hasUnsavedChanges =
     themeMode !== originalSettings.themeMode ||
     network !== originalSettings.network ||
     addressDisplay !== originalSettings.addressDisplay ||
     toastsEnabled !== originalSettings.toastsEnabled ||
-    autoDismiss !== originalSettings.autoDismiss
-
-  // Auto-persist any draft change immediately so values survive a page reload.
-  useEffect(() => {
-    setPersistedSettings({ themeMode, network, addressDisplay, toastsEnabled, autoDismiss })
-  }, [themeMode, network, addressDisplay, toastsEnabled, autoDismiss, setPersistedSettings])
+    autoDismiss !== originalSettings.autoDismiss ||
+    quietHoursEnabled !== originalSettings.quietHoursEnabled ||
+    quietHoursStart !== originalSettings.quietHoursStart ||
+    quietHoursEnd !== originalSettings.quietHoursEnd ||
+    unlockRemindersEnabled !== originalSettings.unlockRemindersEnabled ||
+    locale !== originalSettings.locale
 
   const saveSettings = (next?: SettingsPayload) => {
-    const payload = next ?? { themeMode, network, addressDisplay, toastsEnabled, autoDismiss }
-    setPersistedSettings(payload)
-    setOriginalSettings(payload)
-  }
+    // A caller that just changed state in the same event handler cannot rely on
+    // the render closure (React batches updates), so prefer the explicit payload
+    // when one is supplied. Omitting it commits the current context state.
+    const payload: SettingsPayload = next ?? {
+      themeMode,
+      network,
+      addressDisplay,
+      toastsEnabled,
+      autoDismiss,
+      quietHoursEnabled,
+      quietHoursStart,
+      quietHoursEnd,
+      unlockRemindersEnabled,
+      locale,
+    }
 
-  const resetToDefaults = () => {
-    const payload = { ...defaultPersistedSettings }
     setThemeMode(payload.themeMode)
     setNetwork(payload.network)
     setAddressDisplay(payload.addressDisplay)
     setToastsEnabled(payload.toastsEnabled)
     setAutoDismiss(payload.autoDismiss)
-    saveSettings(payload)
+    setQuietHoursEnabled(payload.quietHoursEnabled)
+    setQuietHoursStart(payload.quietHoursStart)
+    setQuietHoursEnd(payload.quietHoursEnd)
+    setUnlockRemindersEnabled(payload.unlockRemindersEnabled)
+    setPersistedSettings(payload)
+    setOriginalSettings(payload)
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(createTypedCustomEvent(SETTINGS_EVENTS.UPDATED, payload))
+    }
+
+    // Persist to the backend through the outbox-aware client. Network failures are
+    // queued for replay; other failures are surfaced by updateSettings itself.
+    void updateSettings(payload).catch(() => {
+      // updateSettings already enqueues network failures; swallow here so the
+      // local save still succeeds and the indicator reflects the queued state.
+    })
+  }
+
+  const applyThemeMode = (mode: ThemeMode) => {
+    const next: PersistedSettings = { ...persistedSettings, themeMode: mode }
+    setThemeMode(mode)
+    setPersistedSettings(next)
+    setOriginalSettings((prev) => ({ ...prev, themeMode: mode }))
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(createTypedCustomEvent(SETTINGS_EVENTS.UPDATED, next))
+    }
+  }
+
+  const resetToDefaults = () => {
+    const defaults = {
+      themeMode: defaultPersistedSettings.themeMode,
+      network: defaultPersistedSettings.network,
+      addressDisplay: defaultPersistedSettings.addressDisplay,
+      toastsEnabled: defaultPersistedSettings.toastsEnabled,
+      autoDismiss: defaultPersistedSettings.autoDismiss,
+      quietHoursEnabled: defaultPersistedSettings.quietHoursEnabled,
+      quietHoursStart: defaultPersistedSettings.quietHoursStart,
+      quietHoursEnd: defaultPersistedSettings.quietHoursEnd,
+      unlockRemindersEnabled: defaultPersistedSettings.unlockRemindersEnabled,
+      locale: defaultPersistedSettings.locale,
+    }
+
+    setThemeMode(defaults.themeMode)
+    setNetwork(defaults.network)
+    setAddressDisplay(defaults.addressDisplay)
+    setToastsEnabled(defaults.toastsEnabled)
+    setAutoDismiss(defaults.autoDismiss)
+    setQuietHoursEnabled(defaults.quietHoursEnabled)
+    setQuietHoursStart(defaults.quietHoursStart)
+    setQuietHoursEnd(defaults.quietHoursEnd)
+    setUnlockRemindersEnabled(defaults.unlockRemindersEnabled)
+    setPersistedSettings(defaults)
+    setOriginalSettings(defaults)
+
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(createTypedCustomEvent(SETTINGS_EVENTS.UPDATED, defaults))
+    }
   }
 
   const cancelSettings = () => {
@@ -199,6 +439,11 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
     setAddressDisplay(originalSettings.addressDisplay)
     setToastsEnabled(originalSettings.toastsEnabled)
     setAutoDismiss(originalSettings.autoDismiss)
+    setQuietHoursEnabled(originalSettings.quietHoursEnabled)
+    setQuietHoursStart(originalSettings.quietHoursStart)
+    setQuietHoursEnd(originalSettings.quietHoursEnd)
+    setUnlockRemindersEnabled(originalSettings.unlockRemindersEnabled)
+    void setLocale(originalSettings.locale)
   }
 
   // Apply theme to document and keep it in sync with the system preference.
@@ -217,6 +462,8 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
 
     apply()
 
+    if (themeMode !== 'system') return
+
     const mql = window.matchMedia('(prefers-color-scheme: dark)')
     const handler = () => apply()
     mql.addEventListener?.('change', handler)
@@ -229,15 +476,30 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
     addressDisplay,
     toastsEnabled,
     autoDismiss,
+    quietHoursEnabled,
+    quietHoursStart,
+    quietHoursEnd,
+    unlockRemindersEnabled,
+    locale,
     setThemeMode,
     setNetwork,
     setAddressDisplay,
     setToastsEnabled,
     setAutoDismiss,
-    resetToDefaults,
+    setQuietHoursEnabled,
+    setQuietHoursStart,
+    setQuietHoursEnd,
+    setUnlockRemindersEnabled,
+    setLocale,
+    isLocaleLoading,
     saveSettings,
+    applyThemeMode,
+    resetToDefaults,
     cancelSettings,
     hasUnsavedChanges,
+    hasPendingOfflineSave: pendingOfflineSaveCount > 0,
+    pendingOfflineSaveCount,
+    flushPendingOfflineSaves,
   }
 
   return <SettingsContext.Provider value={value}>{children}</SettingsContext.Provider>

@@ -1,7 +1,14 @@
-import { render, screen } from '@testing-library/react'
+import { render, screen, fireEvent } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { vi, describe, it, expect, beforeEach } from 'vitest'
+import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest'
 import Bond from './Bond'
+import { useBonds } from '../hooks/useBonds'
+import type { Bond as ApiBond } from '../api/types'
+import { ApiError } from '../api/client'
+
+vi.mock('../hooks/useBonds', () => ({
+  useBonds: vi.fn(),
+}))
 
 const mockAddToast = vi.fn()
 const mockConnect = vi.fn()
@@ -16,6 +23,34 @@ let mockNetworkMismatch = {
   expected: 'Public (Mainnet)',
   actual: '',
 }
+
+const mockBonds: ApiBond[] = [
+  {
+    id: '1',
+    borrower: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+    amount: '1000.00',
+    asset: 'USDC',
+    status: 'pending',
+    createdAt: '2026-01-01T00:00:00Z',
+    maturesAt: '2099-01-01T00:00:00Z',
+  },
+  {
+    id: '2',
+    borrower: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+    amount: '500.00',
+    asset: 'USDC',
+    status: 'active',
+    createdAt: '2026-01-02T00:00:00Z',
+  },
+  {
+    id: '3',
+    borrower: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+    amount: '750.00',
+    asset: 'USDC',
+    status: 'slashed',
+    createdAt: '2026-01-03T00:00:00Z',
+  },
+]
 
 vi.mock('../components/ToastProvider', () => ({
   useToast: () => ({
@@ -48,7 +83,15 @@ vi.mock('../hooks/useNetworkMismatch', () => ({
 
 vi.mock('react-router-dom', () => ({
   useNavigate: () => mockNavigate,
-  Link: ({ children, to, style }: { children: React.ReactNode; to: string; style?: React.CSSProperties }) => (
+  Link: ({
+    children,
+    to,
+    style,
+  }: {
+    children: React.ReactNode
+    to: string
+    style?: React.CSSProperties
+  }) => (
     <a href={to} style={style}>
       {children}
     </a>
@@ -61,6 +104,12 @@ vi.mock('../components/ConfirmDialog', () => ({
 
 describe('Bond Page', () => {
   beforeEach(() => {
+    vi.mocked(useBonds).mockReturnValue({
+      data: mockBonds,
+      isLoading: false,
+      error: null,
+      refetch: vi.fn().mockResolvedValue(undefined),
+    })
     mockAddToast.mockClear()
     mockConnect.mockClear()
     mockNavigate.mockClear()
@@ -81,22 +130,23 @@ describe('Bond Page', () => {
     expect(screen.getByText(/Lock USDC into the Credence contract/i)).toBeInTheDocument()
   })
 
-  it('renders seeded bond rows (locked, grace-period, active)', () => {
+  it('renders bonds returned by the API', () => {
     render(<Bond />)
     expect(screen.getAllByText('1,000 USDC').length).toBeGreaterThanOrEqual(1)
     expect(screen.getAllByText('500 USDC').length).toBeGreaterThanOrEqual(1)
     expect(screen.getAllByText('750 USDC').length).toBeGreaterThanOrEqual(1)
+    expect(screen.getByText('Pending')).toBeInTheDocument()
   })
 
-  it('shows Show penalty buttons for locked and grace-period bonds only', () => {
+  it('shows a penalty button for bonds that have not matured', () => {
     render(<Bond />)
     const penaltyBtns = screen.getAllByRole('button', { name: /show penalty/i })
-    expect(penaltyBtns).toHaveLength(2)
+    expect(penaltyBtns).toHaveLength(1)
   })
 
   it('shows No early-withdrawal penalty for the active bond', () => {
     render(<Bond />)
-    expect(screen.getByText(/No early-withdrawal penalty/i)).toBeInTheDocument()
+    expect(screen.getAllByText(/No early-withdrawal penalty/i).length).toBeGreaterThanOrEqual(1)
   })
 
   it('disclosure starts collapsed (aria-expanded=false)', () => {
@@ -130,19 +180,48 @@ describe('Bond Page', () => {
     const [lockedBtn] = screen.getAllByRole('button', { name: /show penalty/i })
     await user.click(lockedBtn)
     expect(screen.getByText('Penalty (20%)')).toBeInTheDocument()
-    expect(screen.getByText(/− 200 USDC/i)).toBeInTheDocument()
+    const penaltyAmount = screen.getByText('−200 USDC')
+    expect(penaltyAmount).toBeInTheDocument()
+    expect(penaltyAmount).toHaveClass('bond__penaltyAmount')
     expect(screen.getAllByText('800 USDC').length).toBeGreaterThanOrEqual(1)
   })
 
-  it('grace-period bond breakdown shows 10% penalty and correct values', async () => {
-    const user = userEvent.setup()
+  it('renders the loading state while bonds are being fetched', () => {
+    vi.mocked(useBonds).mockReturnValue({
+      data: [],
+      isLoading: true,
+      error: null,
+      refetch: vi.fn().mockResolvedValue(undefined),
+    })
+
     render(<Bond />)
-    // bond #2 is grace-period: 500 USDC, 10% penalty → 50 USDC penalty, 450 USDC received
-    const penaltyBtns = screen.getAllByRole('button', { name: /show penalty/i })
-    await user.click(penaltyBtns[1])
-    expect(screen.getByText('Penalty (10%)')).toBeInTheDocument()
-    expect(screen.getByText(/− 50 USDC/i)).toBeInTheDocument()
-    expect(screen.getAllByText('450 USDC').length).toBeGreaterThanOrEqual(1)
+    expect(screen.getByRole('status', { name: 'Loading' })).toBeInTheDocument()
+  })
+
+  it('renders an error state with a retry action when loading bonds fails', () => {
+    const refetch = vi.fn().mockResolvedValue(undefined)
+    vi.mocked(useBonds).mockReturnValue({
+      data: [],
+      isLoading: false,
+      error: new ApiError(503, 'Service unavailable'),
+      refetch,
+    })
+
+    render(<Bond />)
+    fireEvent.click(screen.getByRole('button', { name: /try again/i }))
+    expect(refetch).toHaveBeenCalledOnce()
+  })
+
+  it('renders the empty state when the API returns no bonds', () => {
+    vi.mocked(useBonds).mockReturnValue({
+      data: [],
+      isLoading: false,
+      error: null,
+      refetch: vi.fn().mockResolvedValue(undefined),
+    })
+
+    render(<Bond />)
+    expect(screen.getByText('No active bonds')).toBeInTheDocument()
   })
 
   it('shows the Create New Bond card with a create bond button when connected', () => {
@@ -151,18 +230,19 @@ describe('Bond Page', () => {
   })
 
   it('navigates to /bond/new when Create bond is clicked while connected', async () => {
-    const user = userEvent.setup()
+    vi.useFakeTimers()
     render(<Bond />)
-    await user.click(screen.getByRole('button', { name: /^Create bond$/i }))
+    fireEvent.click(screen.getByRole('button', { name: /^Create bond$/i }))
+    await vi.runAllTimersAsync()
     expect(mockNavigate).toHaveBeenCalledWith('/bond/new')
     expect(mockConnect).not.toHaveBeenCalled()
+    vi.useRealTimers()
   })
 
-  it('calls connect when Create bond is clicked while disconnected', async () => {
-    const user = userEvent.setup()
+  it('calls connect when Create bond is clicked while disconnected', () => {
     mockConnected = false
     render(<Bond />)
-    await user.click(screen.getByRole('button', { name: /connect wallet to continue/i }))
+    fireEvent.click(screen.getByRole('button', { name: /connect wallet to continue/i }))
     expect(mockConnect).toHaveBeenCalledTimes(1)
     expect(mockNavigate).not.toHaveBeenCalled()
   })
@@ -184,9 +264,9 @@ describe('Bond Page', () => {
     }
     render(<Bond />)
 
-    const mismatchBanner = screen.getAllByRole('alert').find((el) =>
-      el.textContent?.includes('Network mismatch')
-    )
+    const mismatchBanner = screen
+      .getAllByRole('alert')
+      .find((el) => el.textContent?.includes('Network mismatch'))
     expect(mismatchBanner).toHaveTextContent(
       /Credence is set to Public \(Mainnet\), but Freighter is on Test \(Testnet\)/i
     )
@@ -195,11 +275,12 @@ describe('Bond Page', () => {
       'aria-describedby',
       'bond-network-mismatch'
     )
-    expect(screen.getByRole('button', { name: /switch app to test \(testnet\)/i })).toBeInTheDocument()
+    expect(
+      screen.getByRole('button', { name: /switch app to test \(testnet\)/i })
+    ).toBeInTheDocument()
   })
 
-  it('switches the app network to the connected wallet network from the mismatch banner', async () => {
-    const user = userEvent.setup()
+  it('switches the app network to the connected wallet network from the mismatch banner', () => {
     mockWalletNetwork = 'test'
     mockNetworkMismatch = {
       mismatch: true,
@@ -208,8 +289,49 @@ describe('Bond Page', () => {
     }
     render(<Bond />)
 
-    await user.click(screen.getByRole('button', { name: /switch app to test \(testnet\)/i }))
+    fireEvent.click(screen.getByRole('button', { name: /switch app to test \(testnet\)/i }))
     expect(mockSetNetwork).toHaveBeenCalledWith('test')
+  })
+
+  describe('bond row navigation to detail page', () => {
+    it('renders bond rows with role="link"', () => {
+      render(<Bond />)
+      const rows = screen.getAllByRole('link')
+      expect(rows.length).toBeGreaterThanOrEqual(3)
+    })
+
+    it('clicking a bond row navigates to /bond/:id', () => {
+      render(<Bond />)
+      const rows = screen.getAllByRole('link')
+      fireEvent.click(rows[0])
+      expect(mockNavigate).toHaveBeenCalledWith('/bond/1')
+    })
+
+    it('clicking the second bond row navigates to /bond/2', () => {
+      render(<Bond />)
+      const rows = screen.getAllByRole('link')
+      fireEvent.click(rows[1])
+      expect(mockNavigate).toHaveBeenCalledWith('/bond/2')
+    })
+
+    it('Enter key on a bond row navigates to /bond/:id', () => {
+      render(<Bond />)
+      const rows = screen.getAllByRole('link')
+      fireEvent.keyDown(rows[0], { key: 'Enter' })
+      expect(mockNavigate).toHaveBeenCalledWith('/bond/1')
+    })
+
+    it('Space key on a bond row navigates to /bond/:id', () => {
+      render(<Bond />)
+      const rows = screen.getAllByRole('link')
+      fireEvent.keyDown(rows[0], { key: ' ' })
+      expect(mockNavigate).toHaveBeenCalledWith('/bond/1')
+    })
+
+    it('shows time remaining text for bonds with durationDays', () => {
+      render(<Bond />)
+      expect(screen.getAllByText(/days remaining/i).length).toBeGreaterThanOrEqual(1)
+    })
   })
 
   describe('transaction pending states', () => {
@@ -218,87 +340,77 @@ describe('Bond Page', () => {
     })
 
     afterEach(() => {
-      vi.runAllTimers()
       vi.useRealTimers()
     })
 
     it('create bond button enters aria-busy while transaction is in flight', async () => {
-      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
       render(<Bond />)
 
       const createBtn = screen.getByRole('button', { name: /^Create bond$/i })
       expect(createBtn).not.toHaveAttribute('aria-busy', 'true')
 
-      // start the click but do not advance the timer yet
-      const clickPromise = user.click(createBtn)
-      // while the mock delay is pending, the button should be busy
-      expect(screen.getByRole('button', { name: /^Create bond$/i })).toHaveAttribute(
+      fireEvent.click(createBtn)
+      expect(screen.getByRole('button', { name: /create bond/i })).toHaveAttribute(
         'aria-busy',
         'true'
       )
 
-      // complete the timer so the promise resolves
-      vi.runAllTimers()
-      await clickPromise
+      await vi.runAllTimersAsync()
     })
 
     it('aria-live region announces "Submitting transaction…" while in flight', async () => {
-      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
       render(<Bond />)
 
-      const clickPromise = user.click(screen.getByRole('button', { name: /^Create bond$/i }))
-      expect(screen.getByRole('status')).toHaveTextContent('Submitting transaction…')
+      fireEvent.click(screen.getByRole('button', { name: /^Create bond$/i }))
+      const statusAnnouncer = screen
+        .getAllByRole('status')
+        .find((el) => el.classList.contains('sr-only'))!
+      expect(statusAnnouncer).toHaveTextContent('Submitting transaction…')
 
-      vi.runAllTimers()
-      await clickPromise
+      await vi.runAllTimersAsync()
     })
 
     it('aria-live region is cleared after transaction completes', async () => {
-      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
       render(<Bond />)
 
-      const clickPromise = user.click(screen.getByRole('button', { name: /^Create bond$/i }))
-      vi.runAllTimers()
-      await clickPromise
+      fireEvent.click(screen.getByRole('button', { name: /^Create bond$/i }))
+      await vi.runAllTimersAsync()
 
-      expect(screen.getByRole('status')).toHaveTextContent('')
+      const statusAnnouncer = screen
+        .getAllByRole('status')
+        .find((el) => el.classList.contains('sr-only'))!
+      expect(statusAnnouncer).toHaveTextContent('')
     })
 
     it('navigates to /bond/new after create transaction completes', async () => {
-      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
       render(<Bond />)
 
-      const clickPromise = user.click(screen.getByRole('button', { name: /^Create bond$/i }))
-      vi.runAllTimers()
-      await clickPromise
+      fireEvent.click(screen.getByRole('button', { name: /^Create bond$/i }))
+      await vi.runAllTimersAsync()
 
       expect(mockNavigate).toHaveBeenCalledWith('/bond/new')
     })
 
     it('prevents double-submit: second click while pending is a no-op', async () => {
-      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
       render(<Bond />)
 
       const createBtn = screen.getByRole('button', { name: /^Create bond$/i })
-      const firstClick = user.click(createBtn)
+      fireEvent.click(createBtn)
 
       // Button is now disabled (aria-busy + disabled), second click should not fire
-      await user.click(createBtn)
+      fireEvent.click(createBtn)
 
-      vi.runAllTimers()
-      await firstClick
+      await vi.runAllTimersAsync()
 
       // navigate should only have been called once despite two clicks
       expect(mockNavigate).toHaveBeenCalledTimes(1)
     })
 
     it('create bond button resets to non-loading after transaction completes', async () => {
-      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
       render(<Bond />)
 
-      const clickPromise = user.click(screen.getByRole('button', { name: /^Create bond$/i }))
-      vi.runAllTimers()
-      await clickPromise
+      fireEvent.click(screen.getByRole('button', { name: /^Create bond$/i }))
+      await vi.runAllTimersAsync()
 
       const btn = screen.getByRole('button', { name: /^Create bond$/i })
       expect(btn).not.toHaveAttribute('aria-busy', 'true')

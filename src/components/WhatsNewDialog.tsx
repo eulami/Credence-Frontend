@@ -2,8 +2,10 @@ import { useCallback, useEffect, useId, useRef } from 'react'
 import { createPortal } from 'react-dom'
 import { useFocusTrap } from '../hooks/useFocusTrap'
 import { useProductUpdates } from '../hooks/useProductUpdates'
+import { useScrollPreserver } from '../hooks/useScrollPreserver'
 import type { ProductUpdate } from '../data/productUpdates'
 import Button from './Button'
+import VirtualizedList from './VirtualizedList'
 import './WhatsNewDialog.css'
 
 export interface WhatsNewDialogProps {
@@ -22,8 +24,22 @@ const TAG_LABELS: Record<ProductUpdate['tag'], string> = {
   fix: 'Fixed',
 }
 
-function formatDate(isoDate: string): string {
+export function formatDate(isoDate: string): string {
   const date = new Date(`${isoDate}T00:00:00Z`)
+  // A malformed feed entry must not crash the drawer (or surface the literal
+  // "Invalid Date"): fall back to the raw value so the failure is diagnosable.
+  if (Number.isNaN(date.getTime())) return isoDate
+  // `new Date('2023-02-29T00:00:00Z')` silently rolls over to March 1. Compare
+  // the calendar parts so an out-of-range date is surfaced verbatim instead of
+  // being silently re-dated.
+  const [year, month, day] = isoDate.slice(0, 10).split('-')
+  if (
+    date.getUTCFullYear() !== Number(year) ||
+    date.getUTCMonth() + 1 !== Number(month) ||
+    date.getUTCDate() !== Number(day)
+  ) {
+    return isoDate
+  }
   return date.toLocaleDateString('en-US', {
     year: 'numeric',
     month: 'long',
@@ -33,24 +49,23 @@ function formatDate(isoDate: string): string {
 }
 
 /**
- * Modal dialog listing recent product updates ("What's New" changelog).
+ * Slide-in drawer listing recent product updates ("What's New" / Changelog).
  *
+ * - Sourced from JSON feed (`/changelog.json`) with fallback to static items.
  * - Renders via a React portal into `document.body`.
  * - Focus is trapped inside while open; restored on close.
- * - Escape and backdrop click close the dialog.
- * - Marks all updates as read on open, clearing the notification badge.
+ * - Escape and backdrop click close the drawer.
+ * - Marks all updates as read on open, clearing the notification badge and persisting state.
  */
-export default function WhatsNewDialog({
-  open,
-  onClose,
-  returnFocusRef,
-}: WhatsNewDialogProps) {
+export default function WhatsNewDialog({ open, onClose, returnFocusRef }: WhatsNewDialogProps) {
   const titleId = useId()
   const dialogRef = useRef<HTMLDivElement>(null)
   const closeButtonRef = useRef<HTMLButtonElement>(null)
-  const { updates, markAllRead } = useProductUpdates()
+  const { updates, unreadCount, isLoading, error, markAllRead, refetch } = useProductUpdates()
 
   const handleClose = useCallback(() => onClose(), [onClose])
+
+  useScrollPreserver({ isActive: open })
 
   useFocusTrap({
     containerRef: dialogRef,
@@ -62,16 +77,24 @@ export default function WhatsNewDialog({
 
   useEffect(() => {
     if (!open) return
-    const previousOverflow = document.body.style.overflow
-    document.body.style.overflow = 'hidden'
     markAllRead()
-    return () => {
-      document.body.style.overflow = previousOverflow
-    }
   }, [open, markAllRead])
 
+  // Tracks whether the current interaction began on the backdrop itself. A
+  // click event's target is the nearest common ancestor of where the press and
+  // release happened, so without this a press that starts inside the dialog and
+  // ends on the backdrop is reported as a backdrop click and closes the drawer
+  // mid-interaction (e.g. while selecting text or dragging the scrollbar).
+  const backdropPressRef = useRef(false)
+
+  const handleBackdropMouseDown = (event: React.MouseEvent<HTMLDivElement>) => {
+    backdropPressRef.current = event.target === event.currentTarget
+  }
+
   const handleBackdropClick = (event: React.MouseEvent<HTMLDivElement>) => {
-    if (event.target === event.currentTarget) handleClose()
+    const pressedOnBackdrop = backdropPressRef.current
+    backdropPressRef.current = false
+    if (pressedOnBackdrop && event.target === event.currentTarget) handleClose()
   }
 
   if (!open) return null
@@ -79,8 +102,9 @@ export default function WhatsNewDialog({
   return createPortal(
     <div
       className="whats-new-dialog__backdrop"
+      onMouseDown={handleBackdropMouseDown}
       onClick={handleBackdropClick}
-      aria-hidden={false}
+      aria-hidden={true}
     >
       <div
         ref={dialogRef}
@@ -88,12 +112,16 @@ export default function WhatsNewDialog({
         aria-modal="true"
         aria-labelledby={titleId}
         className="whats-new-dialog"
-        onClick={(e) => e.stopPropagation()}
       >
         <header className="whats-new-dialog__header">
-          <h2 id={titleId} className="whats-new-dialog__title">
-            What&rsquo;s New
-          </h2>
+          <div className="whats-new-dialog__title-container">
+            <h2 id={titleId} className="whats-new-dialog__title">
+              What&rsquo;s New
+            </h2>
+            {unreadCount > 0 && (
+              <span className="whats-new-dialog__unread-badge">{unreadCount} unread</span>
+            )}
+          </div>
           <Button
             ref={closeButtonRef}
             type="button"
@@ -106,25 +134,46 @@ export default function WhatsNewDialog({
           </Button>
         </header>
 
-        <ul className="whats-new-dialog__list" role="list" aria-label="Recent product updates">
-          {updates.map((update) => (
-            <li key={update.id} className="whats-new-dialog__item">
-              <div className="whats-new-dialog__item-meta">
-                <span
-                  className={`whats-new-dialog__tag whats-new-dialog__tag--${update.tag}`}
-                  aria-label={TAG_LABELS[update.tag]}
-                >
-                  {TAG_LABELS[update.tag]}
-                </span>
-                <time className="whats-new-dialog__date" dateTime={update.date}>
-                  {formatDate(update.date)}
-                </time>
-              </div>
-              <p className="whats-new-dialog__item-title">{update.title}</p>
-              <p className="whats-new-dialog__item-description">{update.description}</p>
-            </li>
-          ))}
-        </ul>
+        {isLoading && updates.length === 0 ? (
+          <div className="whats-new-dialog__loading" role="status" aria-live="polite">
+            <div className="whats-new-dialog__spinner" />
+            <p>Loading changelog...</p>
+          </div>
+        ) : error && updates.length === 0 ? (
+          <div className="whats-new-dialog__error" role="alert">
+            <p>Unable to load product updates.</p>
+            <Button type="button" variant="secondary" onClick={refetch}>
+              Retry
+            </Button>
+          </div>
+        ) : (
+          <VirtualizedList
+            className="whats-new-dialog__list"
+            role="list"
+            ariaLabel="Recent product updates"
+            items={updates}
+            itemHeight={118}
+            containerHeight={420}
+            getItemKey={(update, index) => `${update.id}-${index}`}
+            renderItem={(update) => (
+              <li className="whats-new-dialog__item">
+                <div className="whats-new-dialog__item-meta">
+                  <span
+                    className={`whats-new-dialog__tag whats-new-dialog__tag--${update.tag}`}
+                    aria-label={TAG_LABELS[update.tag] ?? update.tag}
+                  >
+                    {TAG_LABELS[update.tag] ?? update.tag}
+                  </span>
+                  <time className="whats-new-dialog__date" dateTime={update.date}>
+                    {formatDate(update.date)}
+                  </time>
+                </div>
+                <p className="whats-new-dialog__item-title">{update.title}</p>
+                <p className="whats-new-dialog__item-description">{update.description}</p>
+              </li>
+            )}
+          />
+        )}
 
         <footer className="whats-new-dialog__footer">
           <Button type="button" variant="secondary" onClick={handleClose}>
@@ -136,3 +185,6 @@ export default function WhatsNewDialog({
     document.body
   )
 }
+
+/** Alias export for ChangelogDrawer to provide descriptive component name. */
+export const ChangelogDrawer = WhatsNewDialog
